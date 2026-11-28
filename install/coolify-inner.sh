@@ -1,0 +1,379 @@
+#!/usr/bin/env bash
+#=============================================================================
+# 🚀 Coolify — Inner-Setup (läuft INNERHALB des LXC)
+# MARKER: COOLIFY-INNER-VERSION 1.0.0
+#-----------------------------------------------------------------------------
+# Wird vom Outer-Script (install/coolify.sh) per pct push + pct exec ausgeführt.
+# Modus/Parameter kommen als Umgebungsvariablen (MODE, PORT, TZ, HOST_NS,
+# ROOT_USER_EMAIL, ROOT_USER_PASSWORD).
+#
+# Coolify selbst wird über den OFFIZIELLEN Installer installiert
+# (cdn.coollabs.io/coolify/install.sh) und über das offizielle Upgrade-Script
+# (cdn.coollabs.io/coolify/upgrade.sh) aktualisiert — hier wird nichts
+# selbst gebaut oder gepinnt.
+#
+# Besonderheiten:
+#   - Root-User wird vorab per ROOT_USER_EMAIL/ROOT_USER_PASSWORD angelegt
+#     (offizielles Feature des Installers) → kein Registrierungs-Fenster.
+#   - Zugangsdaten liegen im CT in /root/.coolify-proxmox-credentials (0600).
+#   - Idempotent: kann beliebig oft erneut ausgeführt werden.
+#=============================================================================
+set -euo pipefail
+
+MODE="${MODE:-install}"
+PORT="${PORT:-8000}"
+TZ="${TZ:-Europe/Berlin}"
+HOST_NS="${HOST_NS:-}"
+ROOT_USER_EMAIL="${ROOT_USER_EMAIL:-admin@coolify.lan}"
+ROOT_USER_PASSWORD="${ROOT_USER_PASSWORD:-}"
+CDN="https://cdn.coollabs.io/coolify"
+DATA_DIR="/data/coolify"
+SRC="${DATA_DIR}/source"
+ENV_FILE="${SRC}/.env"
+COMPOSE_YML="${SRC}/docker-compose.yml"
+COMPOSE_PROD="${SRC}/docker-compose.prod.yml"
+CREDS_FILE="/root/.coolify-proxmox-credentials"
+UNIT_FILE="/etc/systemd/system/coolify-proxmox.service"
+OFFICIAL_FILE="/tmp/coolify-install.sh"
+UPGRADE_FILE="/tmp/coolify-upgrade.sh"
+LOG_FILE="/var/log/coolify-setup.log"
+
+#--- Ausgabe-Helper (VOR dem ersten Aufruf definieren — Grube 22) -------------
+C_INFO='\033[1;36m'; C_OK='\033[1;32m'; C_WARN='\033[1;33m'; C_ERR='\033[1;31m'; C_0='\033[0m'
+info() { printf "${C_INFO}ℹ️${C_0}  %b\n" "$*"; }
+ok()   { printf "${C_OK}✔${C_0}  %b\n" "$*"; }
+warn() { printf "${C_WARN}⚠️${C_0}  %b\n" "$*"; }
+err()  { printf "${C_ERR}✖${C_0}  %b\n" "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+#--- DNS/apt-Härtung (ZeitTracking/NodeN8N-Muster: chmod 0644 + _apt-Selbsttest
+#    + APT::Sandbox::User=root-Fallback + 3 konsekutive getent-Erfolge) -------
+verify_dns_or_fix() {
+  local ok_count=0 tries=0
+  while (( tries < 10 )); do
+    if getent hosts deb.debian.org >/dev/null 2>&1; then
+      ok_count=$((ok_count+1))
+      if (( ok_count >= 3 )); then
+        ok "DNS-Auflösung stabil (3 aufeinanderfolgende Erfolge)."
+        return 0
+      fi
+    else
+      ok_count=0
+    fi
+    sleep 2
+    tries=$((tries+1))
+  done
+  warn "DNS flaky — schreibe Fallback-Nameserver nach /etc/resolv.conf ..."
+  {
+    if [[ -n "$HOST_NS" ]]; then echo "nameserver ${HOST_NS}"; fi
+    echo "nameserver 1.1.1.1"
+    echo "nameserver 8.8.8.8"
+  } > /etc/resolv.conf
+  chmod 0644 /etc/resolv.conf
+  ok_count=0
+  tries=0
+  while (( tries < 5 )); do
+    if getent hosts deb.debian.org >/dev/null 2>&1; then
+      ok_count=$((ok_count+1))
+      if (( ok_count >= 3 )); then
+        ok "DNS-Fallback wirksam."
+        return 0
+      fi
+    else
+      ok_count=0
+    fi
+    sleep 2
+    tries=$((tries+1))
+  done
+  die "DNS endgültig defekt — im CT prüfen: 'cat /etc/resolv.conf' und 'getent hosts deb.debian.org'."
+}
+
+fix_dns() {
+  info "DNS/Rechte-Härtung (resolv.conf 0644, nsswitch.conf 0644, apt-Sandbox-Test) ..."
+  local f
+  for f in /etc/resolv.conf /etc/nsswitch.conf /etc/hosts; do
+    if [[ -e "$f" ]]; then chmod 0644 "$f" 2>/dev/null || true; fi
+  done
+  # apt-Sandbox-Selbsttest: _apt muss selbst auflösen können
+  local sandbox_ok=0
+  if command -v runuser >/dev/null 2>&1 && id _apt >/dev/null 2>&1; then
+    if runuser -u _apt -- getent hosts deb.debian.org >/dev/null 2>&1; then
+      sandbox_ok=1
+    fi
+  fi
+  if (( sandbox_ok != 1 )); then
+    warn "apt-Sandbox (_apt) löst DNS nicht selbst auf — setze APT::Sandbox::User=root."
+    printf 'APT::Sandbox::User "root";\n' > /etc/apt/apt.conf.d/99coolify-sandbox
+  fi
+  verify_dns_or_fix
+}
+
+#--- curl sicherstellen, BEVOR irgendetwas heruntergeladen wird (Grube 21) ----
+ensure_curl() {
+  if command -v curl >/dev/null 2>&1; then
+    ok "curl vorhanden."
+    return 0
+  fi
+  info "curl fehlt auf dem nackten Template — installiere ..."
+  if ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates; then
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates
+  fi
+  ok "curl installiert."
+}
+
+#--- apt ----------------------------------------------------------------------
+apt_update_with_retries() {
+  local attempt=1
+  while (( attempt <= 5 )); do
+    if apt-get update -qq; then
+      ok "apt-get update erfolgreich."
+      return 0
+    fi
+    warn "apt-get update Versuch ${attempt}/5 fehlgeschlagen — Retry in 5 s ..."
+    sleep 5
+    attempt=$((attempt+1))
+  done
+  die "apt-get update endgültig fehlgeschlagen (5 Versuche) — DNS prüfen: 'getent hosts deb.debian.org'."
+}
+
+#--- Basis-Pakete (alles, was der offizielle Installer voraussetzt) -----------
+base_packages() {
+  info "Installiere Basis-Pakete (ca-certificates, curl, wget, git, jq, openssl, openssh-server) ..."
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates curl wget git jq openssl openssh-server
+  # Coolify verwaltet sogar localhost per SSH → sshd muss laufen
+  if systemctl enable --now ssh >/dev/null 2>&1; then
+    ok "OpenSSH-Server aktiv (Coolify verwaltet den Server per SSH)."
+  else
+    warn "sshd konnte nicht aktiviert werden — falls Coolify den Server nicht verwalten kann: 'systemctl status ssh' im CT."
+  fi
+}
+
+#--- Docker CE + Compose ------------------------------------------------------
+install_docker() {
+  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+    local ver
+    ver="$(docker --version 2>/dev/null | awk '{print $3}' | tr -d ',' || true)"
+    ok "Docker + Compose bereits installiert (${ver:-unbekannt})."
+    systemctl enable --now docker >/dev/null 2>&1 || true
+    return 0
+  fi
+  info "Installiere Docker CE (download.docker.com) — der offizielle Coolify-Installer überspringt Docker dann ..."
+  local codename arch
+  codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-bookworm}")"
+  arch="$(dpkg --print-architecture)"
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL --proto '=https' --tlsv1.2 https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+  printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian %s stable\n' "$arch" "$codename" > /etc/apt/sources.list.d/docker.list
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  systemctl enable --now docker
+  ok "Docker CE + Compose-Plugin installiert."
+}
+
+#--- Zugangsdaten -------------------------------------------------------------
+read_cred() {
+  grep "^$1=" "$CREDS_FILE" 2>/dev/null | head -1 | cut -d= -f2- || true
+}
+
+ensure_credentials() {
+  if [[ -n "$(read_cred COOLIFY_ROOT_EMAIL)" && -n "$(read_cred COOLIFY_ROOT_PASSWORD)" ]]; then
+    ok "Zugangsdaten vorhanden (${CREDS_FILE})."
+  else
+    local pw="$ROOT_USER_PASSWORD"
+    if [[ -z "$pw" ]]; then
+      pw="$(openssl rand -hex 12)"
+    fi
+    {
+      echo "COOLIFY_ROOT_EMAIL=${ROOT_USER_EMAIL}"
+      echo "COOLIFY_ROOT_PASSWORD=${pw}"
+    } > "$CREDS_FILE"
+    chmod 0600 "$CREDS_FILE"
+    ok "Zugangsdaten erzeugt (${CREDS_FILE}, 0600)."
+  fi
+  ROOT_USER_EMAIL="$(read_cred COOLIFY_ROOT_EMAIL)"
+  ROOT_USER_PASSWORD="$(read_cred COOLIFY_ROOT_PASSWORD)"
+}
+
+#--- Stack (offizielle Compose-Dateien, wie in upgrade.sh) --------------------
+compose_cmd() {
+  docker compose --env-file "$ENV_FILE" --project-directory "$SRC" \
+    -f "$COMPOSE_YML" -f "$COMPOSE_PROD" "$@"
+}
+
+require_install_present() {
+  if [[ ! -f "$ENV_FILE" || ! -f "$COMPOSE_YML" || ! -f "$COMPOSE_PROD" ]]; then
+    die "Coolify-Installation unvollständig (${ENV_FILE} / Compose-Dateien fehlen) — erst installieren: Outer-Script ohne --update."
+  fi
+}
+
+#--- Offizieller Installer ----------------------------------------------------
+run_official_install() {
+  info "Lade offiziellen Coolify-Installer (${CDN}/install.sh) ..."
+  if ! curl -fsSL --proto '=https' --tlsv1.2 -o "$OFFICIAL_FILE" "${CDN}/install.sh"; then
+    rm -f "$OFFICIAL_FILE"
+    die "Download des offiziellen Installers fehlgeschlagen: ${CDN}/install.sh — DNS/Netz prüfen, dann erneut ausführen."
+  fi
+  if ! grep -q 'github.com/coollabsio/coolify' "$OFFICIAL_FILE"; then
+    rm -f "$OFFICIAL_FILE"
+    die "Offizieller Installer ohne Marker geladen (CDN-Lag?) — 1–2 Minuten warten, dann erneut ausführen."
+  fi
+  info "Führe offiziellen Coolify-Installer aus (legt Root-User automatisch an) ..."
+  if ! env ROOT_USER_EMAIL="$ROOT_USER_EMAIL" ROOT_USER_PASSWORD="$ROOT_USER_PASSWORD" \
+       bash "$OFFICIAL_FILE" 2>&1 | tee "$LOG_FILE"; then
+    err "--- Letzte 40 Zeilen des Install-Logs ---"
+    tail -n 40 "$LOG_FILE" || true
+    die "Offizieller Coolify-Installer fehlgeschlagen — Log: ${LOG_FILE}. Der Installer ist idempotent: einfach erneut ausführen."
+  fi
+  ok "Offizielle Installation abgeschlossen."
+}
+
+#--- Offizielles Upgrade ------------------------------------------------------
+run_official_upgrade() {
+  require_install_present
+  info "Lade offizielles Coolify-Upgrade (${CDN}/upgrade.sh) ..."
+  if ! curl -fsSL --proto '=https' --tlsv1.2 -o "$UPGRADE_FILE" "${CDN}/upgrade.sh"; then
+    rm -f "$UPGRADE_FILE"
+    die "Download des offiziellen Upgrade-Scripts fehlgeschlagen: ${CDN}/upgrade.sh — DNS/Netz prüfen, dann erneut ausführen."
+  fi
+  if ! grep -q 'cdn.coollabs.io/coolify' "$UPGRADE_FILE"; then
+    rm -f "$UPGRADE_FILE"
+    die "Upgrade-Script ohne Marker geladen (CDN-Lag?) — 1–2 Minuten warten, dann erneut ausführen."
+  fi
+  info "Führe offizielles Coolify-Upgrade aus (zieht neue Images, startet Stack neu) ..."
+  if ! bash "$UPGRADE_FILE" 2>&1 | tee -a "$LOG_FILE"; then
+    err "--- Letzte 40 Zeilen des Upgrade-Logs ---"
+    tail -n 40 "$LOG_FILE" || true
+    die "Coolify-Upgrade fehlgeschlagen — Log: ${LOG_FILE}. Upgrade-Logs im CT: 'tail -n 50 ${SRC}/upgrade-*.log'."
+  fi
+  ok "Upgrade abgeschlossen."
+}
+
+#--- Port (APP_PORT in der offiziellen .env) ----------------------------------
+apply_port() {
+  if [[ ! -f "$ENV_FILE" ]]; then
+    warn "${ENV_FILE} fehlt — Port-Override übersprungen."
+    return 0
+  fi
+  local current
+  current="$(grep '^APP_PORT=' "$ENV_FILE" 2>/dev/null | head -1 | cut -d= -f2- || true)"
+  if [[ "$current" == "$PORT" ]]; then
+    ok "APP_PORT=${PORT} bereits gesetzt."
+    return 0
+  fi
+  if grep -q '^APP_PORT=' "$ENV_FILE"; then
+    sed -i "s/^APP_PORT=.*/APP_PORT=${PORT}/" "$ENV_FILE"
+  else
+    printf 'APP_PORT=%s\n' "$PORT" >> "$ENV_FILE"
+  fi
+  ok "APP_PORT=${PORT} gesetzt — starte Stack neu ..."
+  compose_cmd up -d --remove-orphans --force-recreate
+}
+
+#--- systemd-Unit (detached, Grube 23: oneshot + RemainAfterExit — NIE attached
+#    compose up als Main-Process; Ausfallsicherung zusätzlich restart: always) --
+write_unit() {
+  info "Schreibe systemd-Unit ${UNIT_FILE} (detached, oneshot+RemainAfterExit) ..."
+  cat > "$UNIT_FILE" <<UNIT
+[Unit]
+Description=Coolify (Docker Compose, Coolify-Proxmox-Installer)
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=600
+ExecStart=/usr/bin/docker compose --env-file ${ENV_FILE} --project-directory ${SRC} -f ${COMPOSE_YML} -f ${COMPOSE_PROD} up -d --remove-orphans
+ExecStop=/usr/bin/docker compose --env-file ${ENV_FILE} --project-directory ${SRC} -f ${COMPOSE_YML} -f ${COMPOSE_PROD} stop
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  ok "Unit geschrieben."
+}
+
+#--- Health-Warten ------------------------------------------------------------
+wait_health() {
+  local tries=0 code=""
+  info "Warte auf Coolify-Weboberfläche (localhost:${PORT}) ..."
+  while (( tries < 90 )); do
+    # curl -sL: 2xx/3xx zählen (Grube 24 — kein Health-Check ohne -L)
+    code="$(curl -sL -o /dev/null -m 5 -w '%{http_code}' "http://localhost:${PORT}/" || true)"
+    if [[ "$code" =~ ^(2|3)[0-9][0-9]$ ]]; then
+      ok "Web-UI antwortet (HTTP ${code})."
+      return 0
+    fi
+    sleep 2
+    tries=$((tries+1))
+  done
+  return 1
+}
+
+die_diagnostics() {
+  err "Coolify-Weboberfläche antwortet nicht auf localhost:${PORT}."
+  err "--- Container-Status (lock-frei) ---"
+  timeout 15 docker ps -a --filter name=coolify --format 'table {{.Names}}\t{{.Status}}' 2>/dev/null || true
+  err "--- Letzte 30 Zeilen der Coolify-Logs ---"
+  timeout 15 docker logs --tail 30 coolify 2>&1 || true
+  die "Stack nicht erreichbar — Logs oben lesen. Danach Outer erneut ausführen: --update"
+}
+
+stack_status() {
+  info "Container-Status:"
+  docker ps --filter name=coolify --format '  {{.Names}}: {{.Status}}' || true
+  local img
+  img="$(docker images --format '{{.Repository}}:{{.Tag}} ({{.Size}})' 2>/dev/null | grep -E 'coolify' | head -1 || true)"
+  if [[ -n "$img" ]]; then
+    info "Image: ${img}"
+  fi
+}
+
+print_inner_summary() {
+  echo ""
+  ok "${MODE} abgeschlossen: Coolify läuft im CT."
+  ok "Web-UI:  http://<CT-IP>:${PORT}  (lokal: http://localhost:${PORT})"
+  ok "Login:   ${ROOT_USER_EMAIL} / ${ROOT_USER_PASSWORD}"
+  ok "Daten:   ${DATA_DIR} (APP_KEY unveränderlich in ${ENV_FILE}!)"
+  ok "Zugangsdaten-Datei: ${CREDS_FILE} (0600, nach Passwortwechsel im UI aktualisieren/löschen)"
+  ok "Log:     ${LOG_FILE}"
+  echo ""
+}
+
+#--- Main (Funktionen zuerst, dann Aufrufe — Grube 22) ------------------------
+assert_root() {
+  if [[ $EUID -ne 0 ]]; then
+    die "Inner-Script muss als root laufen (Outer ruft es per pct exec als root auf)."
+  fi
+}
+
+main() {
+  assert_root
+  info "Coolify-Inner-Setup (Modus: ${MODE}) gestartet."
+  ensure_curl
+  fix_dns
+  apt_update_with_retries
+  base_packages
+  install_docker
+  ensure_credentials
+
+  if [[ "$MODE" == "update" ]]; then
+    run_official_upgrade
+  else
+    run_official_install
+  fi
+
+  apply_port
+  write_unit
+  systemctl enable coolify-proxmox.service >/dev/null 2>&1 || true
+  if ! wait_health; then
+    die_diagnostics
+  fi
+  stack_status
+  print_inner_summary
+}
+
+main
