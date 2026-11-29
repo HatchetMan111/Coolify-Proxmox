@@ -66,7 +66,7 @@ link_real() {
     ln -sf "$real" "$dir/$tool"
   fi
 }
-REAL_TOOLS=(bash cat grep sed awk cut head tail sort tr cp rm mkdir mktemp chmod install basename dirname env tee timeout dpkg readlink uname id stat touch sleep openssl)
+REAL_TOOLS=(bash cat grep sed awk cut head tail sort tr cp rm mkdir mktemp chmod install basename dirname env tee timeout dpkg readlink uname id stat touch sleep openssl fold shuf)
 for t in "${REAL_TOOLS[@]}"; do
   link_real "$BIN_OUTER" "$t"
   link_real "$BIN_INNER" "$t"
@@ -428,7 +428,20 @@ case "${1:-}" in
     exit 0
     ;;
   images) printf 'registry.coollabs.io/coollabsio/coolify:latest  1.2GB\n'; exit 0 ;;
-  logs) exit 0 ;;
+  logs)
+    if [[ "${COOLIFY_ROOT_USER_MISSING:-0}" == "1" ]]; then
+      printf '  ERROR  Invalid Root User Environment Variables\n  → The password must contain at least one uppercase and one lowercase letter, one number and one symbol.\n'
+    fi
+    exit 0
+    ;;
+  exec)
+    if [[ "${COOLIFY_ROOT_USER_MISSING:-0}" == "1" ]]; then
+      echo "mock: psql root-user-verify" >&2
+      exit 1
+    fi
+    printf 'admin@coolify.lan\n'
+    exit 0
+    ;;
   compose)
     shift
     while [[ $# -gt 0 ]]; do
@@ -624,7 +637,9 @@ services:
       - "${APP_PORT:-8000}:8080"
 YML
   cp "$SB/data/coolify/source/docker-compose.yml" "$SB/data/coolify/source/docker-compose.prod.yml"
-  printf 'COOLIFY_ROOT_EMAIL=admin@coolify.lan\nCOOLIFY_ROOT_PASSWORD=seededpassword\n' > "$SB/root/.coolify-proxmox-credentials"
+  # Default = Policy-konform (Groß/Klein/Ziffer/Symbol); Tests mit Altlast
+  # überschreiben die Credentials-Datei gezielt (siehe C26)
+  printf 'COOLIFY_ROOT_EMAIL=admin@coolify.lan\nCOOLIFY_ROOT_PASSWORD=SeededPass1!\n' > "$SB/root/.coolify-proxmox-credentials"
   chmod 0600 "$SB/root/.coolify-proxmox-credentials"
 }
 
@@ -705,7 +720,7 @@ a_file "$SB/root/.coolify-proxmox-credentials"
 p="$(stat -c %a "$SB/root/.coolify-proxmox-credentials" 2>/dev/null || echo 0)"
 if [[ "$p" == "600" ]]; then ok_a; else fail_a "Credentials-Perms=$p (erwartet 600)"; fi
 PW="$(grep '^COOLIFY_ROOT_PASSWORD=' "$SB/root/.coolify-proxmox-credentials" | cut -d= -f2-)"
-if [[ -n "$PW" ]] && (( ${#PW} >= 16 )); then ok_a; else fail_a "generiertes Passwort zu kurz/leer: '$PW'"; fi
+if [[ -n "$PW" ]] && (( ${#PW} >= 12 )); then ok_a; else fail_a "generiertes Passwort zu kurz/leer: '$PW'"; fi
 a "Login:" "$LOG"
 a "$PW" "$LOG"
 a "admin@coolify.lan" "$LOG"
@@ -732,19 +747,21 @@ a "Installation abgeschlossen"
 a "http://10.0.0.42:8000"
 
 #==============================================================================
-# C2: CT_ID/PORT/Credentials per Umgebungsvariable überschreiben
+# C2: CT_ID/PORT/ROOT-User-Override
+# (Achtung: nicht-policy-konforme WERTE werden absichtlich ersetzt — der
+# Installer garantiert Coolifys Passwort-Policy, siehe C26)
 #==============================================================================
 section "C2: CT_ID/PORT/ROOT-User-Override"
 CASE="C2-override"; reset_case
-run_outer CT_ID=200 PORT=9000 ROOT_USER_EMAIL=phil@example.de ROOT_USER_PASSWORD=secret123
+run_outer CT_ID=200 PORT=9000 ROOT_USER_EMAIL=phil@example.de ROOT_USER_PASSWORD='Secret123!'
 a_exit0
 a "200 local:vztmpl" "$STATE/pct-create-args.txt"
 a "APP_PORT=9000" "$SB/data/coolify/source/.env"
 a "--force-recreate" "$STATE/docker-compose-calls.txt"
 a "COOLIFY_ROOT_EMAIL=phil@example.de" "$SB/root/.coolify-proxmox-credentials"
-a "COOLIFY_ROOT_PASSWORD=secret123" "$SB/root/.coolify-proxmox-credentials"
+a "COOLIFY_ROOT_PASSWORD=Secret123!" "$SB/root/.coolify-proxmox-credentials"
 a "phil@example.de" "$LOG"
-a "secret123" "$LOG"
+a "Secret123!" "$LOG"
 a "http://10.0.0.42:9000"
 
 #==============================================================================
@@ -766,7 +783,7 @@ a "Update abgeschlossen"
 a "APP_KEY=base64:MOCKAPPKEY==" "$SB/data/coolify/source/.env"
 PW_AFTER="$(grep '^COOLIFY_ROOT_PASSWORD=' "$SB/root/.coolify-proxmox-credentials" | cut -d= -f2-)"
 if [[ "$PW_BEFORE" == "$PW_AFTER" && -n "$PW_AFTER" ]]; then ok_a; else fail_a "Credentials wurden beim Update verändert ($PW_BEFORE → $PW_AFTER)"; fi
-a "seededpassword" "$LOG"
+a "SeededPass1!" "$LOG"
 
 #==============================================================================
 # C4: --update auf GESTOPPTEM CT → startet ihn selbst (Grube 10)
@@ -1036,6 +1053,43 @@ a_fail
 a "Coolify-Upgrade fehlgeschlagen"
 a "Inner-Setup fehlgeschlagen"
 a "upgrade-*.log"
+
+#==============================================================================
+# C26: Live-Grube CT 116 — Altlast-Passwort (hex) erfüllt Policy nicht →
+#      wird beim Update automatisch ersetzt; Ergebnis ist Policy-konform
+#==============================================================================
+section "C26: Policy-Fix (Altlast-Passwort)"
+CASE="C26-policy-fix"; reset_case
+set_list "105 running  coolify"
+seed_coolify_install
+printf 'COOLIFY_ROOT_EMAIL=admin@coolify.lan\nCOOLIFY_ROOT_PASSWORD=0eded6515670b0e70f53ce44\n' > "$SB/root/.coolify-proxmox-credentials"
+ARGS=(--update)
+run_outer
+a_exit0
+a "Passwort-Policy nicht"
+a "Neues Policy-konformes Passwort erzeugt"
+NEWPW="$(grep '^COOLIFY_ROOT_PASSWORD=' "$SB/root/.coolify-proxmox-credentials" | cut -d= -f2-)"
+ok_len=0; ok_case=0; ok_digit=0; ok_sym=0
+[[ ${#NEWPW} -ge 8 ]] && ok_len=1
+[[ "$NEWPW" == *[[:lower:]]* && "$NEWPW" == *[[:upper:]]* ]] && ok_case=1
+[[ "$NEWPW" == *[[:digit:]]* ]] && ok_digit=1
+[[ "$NEWPW" == *[^[:alnum:]]* ]] && ok_sym=1
+if [[ "$ok_len$ok_case$ok_digit$ok_sym" == "1111" ]]; then ok_a; else fail_a "neues Passwort nicht policy-konform: '$NEWPW'"; fi
+a_no "0eded6515670b0e70f53ce44" "$SB/root/.coolify-proxmox-credentials"
+a "Root-User vorhanden"
+a "Verifikation bestanden"
+
+#==============================================================================
+# C27: Root-User-Verify schlägt fehl → harte Diagnose (Seeder-Fehler)
+#==============================================================================
+section "C27: Root-User fehlt → Diagnose"
+CASE="C27-rootuser-fail"; reset_case
+run_outer COOLIFY_ROOT_USER_MISSING=1
+a_fail
+a "Root-User (id 0) existiert NICHT"
+a "Seeder-Diagnose"
+a "Passwort-Policy"
+a "Inner-Setup fehlgeschlagen"
 
 #==============================================================================
 # Summary

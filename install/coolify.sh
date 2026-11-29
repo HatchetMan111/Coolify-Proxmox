@@ -330,6 +330,10 @@ fetch_login_credentials() {
   pw="$(printf '%s\n' "$raw" | grep '^COOLIFY_ROOT_PASSWORD=' | head -1 | cut -d= -f2- || true)"
   LOGIN_EMAIL="${email:-$ROOT_USER_EMAIL}"
   LOGIN_PASSWORD="$pw"
+  if [[ -z "$LOGIN_PASSWORD" ]]; then
+    warn "Keine Zugangsdaten im CT gefunden (${CREDS_FILE}) — Login-Daten stehen im Inner-Log:"
+    warn "  pct exec ${CT_ID} -- tail -n 30 /var/log/coolify-setup.log"
+  fi
 }
 
 #--- Verifikation -------------------------------------------------------------

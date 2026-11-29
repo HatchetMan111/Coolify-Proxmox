@@ -27,7 +27,7 @@ Das Script muss **auf dem Proxmox-Host** (als root) ausgeführt werden.
 | Features | unprivileged, `nesting=1,keyctl=1` (Docker-in-LXC), `onboot=1` |
 | Hostname | `coolify` |
 | Installation | **offizieller Coolify-Installer** (`cdn.coollabs.io/coolify/install.sh`) — kein eigenes Nachbauen, nichts gepinnt |
-| Login | Root-User wird automatisch angelegt (`ROOT_USER_EMAIL`/`ROOT_USER_PASSWORD` — offizielles Installer-Feature) → **kein Registrierungs-Fenster** |
+| Login | Root-User wird automatisch angelegt (`ROOT_USER_EMAIL`/`ROOT_USER_PASSWORD` — offizielles Installer-Feature) → **kein Registrierungs-Fenster**; Passwort wird **Coolify-Policy-konform** generiert (min. 8, Groß+Klein, Ziffer, Symbol — reine Hex-Passwörter lehnt der `RootUserSeeder` ab, v1.0.1 fixt das) |
 | Stack | Docker CE + Compose, dann Coolify-Container + Postgres 15 + Redis 7 + Proxy (Traefik) |
 | Web-UI | `http://<CT-IP>:8000` (Port änderbar via `PORT=`) |
 | Daten | `/data/coolify` im CT (inkl. `source/.env` mit dem kritischen `APP_KEY`) |
@@ -92,7 +92,7 @@ Fehlerkette (Zeile, Call-Stack, Inner-Log-Tail) ausgegeben.
 | `PORT` | `8000` | Web-UI-Port (`APP_PORT` in `/data/coolify/source/.env`) |
 | `TZ` | `Europe/Berlin` | Zeitzone |
 | `ROOT_USER_EMAIL` | `admin@coolify.lan` | Login-E-Mail für den automatisch angelegten Root-User |
-| `ROOT_USER_PASSWORD` | zufällig | eigenes Anfangs-Passwort setzen (sonst generiert) |
+| `ROOT_USER_PASSWORD` | zufällig, policy-konform | eigenes Anfangs-Passwort setzen — muss Coolifys Policy erfüllen (min. 8, Groß+Klein, Ziffer, Symbol), sonst wird automatisch ein konformes generiert |
 | `UNPRIVILEGED` | `1` | `0` = privilegiertes LXC (nicht nötig) |
 
 Beispiel:

@@ -179,11 +179,26 @@ read_cred() {
 
 ensure_credentials() {
   if [[ -n "$(read_cred COOLIFY_ROOT_EMAIL)" && -n "$(read_cred COOLIFY_ROOT_PASSWORD)" ]]; then
-    ok "Zugangsdaten vorhanden (${CREDS_FILE})."
+    # Bestands-Installationen (v1.0.0): Passwort auf Coolifys Policy prüfen
+    # (mind. 8, Groß+Klein, Ziffer, Symbol — RootUserSeeder) und bei Bedarf
+    # ein konformes generieren (der alte Wert passt dann nicht mehr!)
+    if ! password_policy_ok "$(read_cred COOLIFY_ROOT_PASSWORD)"; then
+      warn "Gespeichertes Root-Passwort erfüllt Coolifys Passwort-Policy nicht (mixedCase/numbers/symbols) — generiere ein neues ..."
+      local newpw
+      newpw="$(generate_password)"
+      sed -i "s|^COOLIFY_ROOT_PASSWORD=.*|COOLIFY_ROOT_PASSWORD=${newpw}|" "$CREDS_FILE"
+      chmod 0600 "$CREDS_FILE"
+      ok "Neues Policy-konformes Passwort erzeugt — es steht am Ende der Installation."
+    else
+      ok "Zugangsdaten vorhanden (${CREDS_FILE})."
+    fi
   else
     local pw="$ROOT_USER_PASSWORD"
     if [[ -z "$pw" ]]; then
-      pw="$(openssl rand -hex 12)"
+      pw="$(generate_password)"
+    elif ! password_policy_ok "$pw"; then
+      warn "Übergebenes ROOT_USER_PASSWORD erfüllt Coolifys Policy nicht (min. 8, Groß+Klein, Ziffer, Symbol) — generiere ein konformes ..."
+      pw="$(generate_password)"
     fi
     {
       echo "COOLIFY_ROOT_EMAIL=${ROOT_USER_EMAIL}"
@@ -194,6 +209,30 @@ ensure_credentials() {
   fi
   ROOT_USER_EMAIL="$(read_cred COOLIFY_ROOT_EMAIL)"
   ROOT_USER_PASSWORD="$(read_cred COOLIFY_ROOT_PASSWORD)"
+}
+
+# Coolifys RootUserSeeder-Policy: min:8, mixedCase, letters, numbers, symbols,
+# uncompromised (letzteres kann lokal nicht geprüft werden — der Seeder
+# validiert es beim Boot erneut und meldet Fehler im Container-Log).
+password_policy_ok() {
+  local pw=$1
+  [[ ${#pw} -ge 8 ]] \
+    && [[ "$pw" == *[[:lower:]]* ]] \
+    && [[ "$pw" == *[[:upper:]]* ]] \
+    && [[ "$pw" == *[[:digit:]]* ]] \
+    && [[ "$pw" == *[^[:alnum:]]* ]]
+}
+
+generate_password() {
+  # 12-stellig: 4 Klein + 4 Groß + 2 Ziffer + 2 Symbol (Policy-konform,
+  # gemischt) — garantiert jede Zeichenklasse, kein head-c-Truncation-Risiko
+  local lower upper digits syms
+  lower="$(openssl rand -base64 32 | tr -dc 'a-z' | head -c 4)"
+  upper="$(openssl rand -base64 32 | tr -dc 'A-Z' | head -c 4)"
+  digits="$(openssl rand -base64 32 | tr -dc '0-9' | head -c 2)"
+  syms='!@%#'
+  local s1="${syms:$((RANDOM % 4)):1}" s2="${syms:$((RANDOM % 4)):1}"
+  printf '%s' "${lower}${upper}${digits}${s1}${s2}" | fold -w1 | shuf | tr -d '\n'
 }
 
 #--- Stack (offizielle Compose-Dateien, wie in upgrade.sh) --------------------
@@ -319,7 +358,30 @@ die_diagnostics() {
   timeout 15 docker ps -a --filter name=coolify --format 'table {{.Names}}\t{{.Status}}' 2>/dev/null || true
   err "--- Letzte 30 Zeilen der Coolify-Logs ---"
   timeout 15 docker logs --tail 30 coolify 2>&1 || true
+  err "--- Root-User-Seed-Diagnose (komplette Ausgabe) ---"
+  timeout 15 docker logs coolify 2>&1 | grep -E 'Root [Uu]ser|root user|Invalid Root|→|SUCCESS|ERROR' | head -15 || true
   die "Stack nicht erreichbar — Logs oben lesen. Danach Outer erneut ausführen: --update"
+}
+
+# Prüft, ob der Root-User wirklich existiert (User::id 0) — der Seeder
+# schreibt Fehler nur als ERROR-Zeilen ins Container-Log, der Container
+# bleibt dabei healthy. Deshalb hier aktiv verifizieren statt Logs raten.
+verify_root_user() {
+  info "Prüfe, ob der Root-User angelegt wurde (Coolify-DB, User id 0) ..."
+  local out
+  if out="$(timeout 30 docker exec coolify-db psql -U coolify -d coolify -tAc \
+       "SELECT email FROM users WHERE id = 0;" 2>/dev/null)"; then
+    if [[ -n "$out" ]]; then
+      ok "Root-User vorhanden: ${out}"
+      return 0
+    fi
+  fi
+  err "Root-User (id 0) existiert NICHT — der Seeder hat ihn abgelehnt."
+  err "--- Seeder-Diagnose (komplette ERROR-Ausgabe aus dem Container-Log) ---"
+  timeout 15 docker logs coolify 2>&1 | grep -E 'Root [Uu]ser|root user|Invalid Root|→|SUCCESS|ERROR' | head -15 || true
+  err "--- .env ROOT-Zeilen ---"
+  grep -E '^ROOT_USER' "$ENV_FILE" 2>/dev/null || true
+  die "Root-User konnte nicht angelegt werden — Ursache steht oben (meist Passwort-Policy: min. 8, Groß+Klein, Ziffer, Symbol). Credentials im CT: ${CREDS_FILE}"
 }
 
 stack_status() {
@@ -372,6 +434,8 @@ main() {
   if ! wait_health; then
     die_diagnostics
   fi
+  # Web-UI läuft, aber evtl. ohne Root-User (Seeder-Fehler) → aktiv prüfen
+  verify_root_user
   stack_status
   print_inner_summary
 }
