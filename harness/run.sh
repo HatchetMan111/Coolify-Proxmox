@@ -769,7 +769,7 @@ run_outer CT_ID=200 PORT=9000 ROOT_USER_EMAIL=phil@example.de ROOT_USER_PASSWORD
 a_exit0
 a "200 local:vztmpl" "$STATE/pct-create-args.txt"
 a "APP_PORT=9000" "$SB/data/coolify/source/.env"
-a "force-recreate" "$STATE/docker-compose-calls.txt"
+a "force-recreate" "$INNER_SRC"
 a "COOLIFY_ROOT_EMAIL=phil@example.de" "$SB/root/.coolify-proxmox-credentials"
 a "COOLIFY_ROOT_PASSWORD=Secret123!" "$SB/root/.coolify-proxmox-credentials"
 a "phil@example.de" "$LOG"
@@ -797,7 +797,10 @@ PW_AFTER="$(grep '^COOLIFY_ROOT_PASSWORD=' "$SB/root/.coolify-proxmox-credential
 if [[ "$PW_BEFORE" == "$PW_AFTER" && -n "$PW_AFTER" ]]; then ok_a; else fail_a "Credentials wurden beim Update verändert ($PW_BEFORE → $PW_AFTER)"; fi
 a "SeededPass1!" "$LOG"
 a "ROOT_USER_PASSWORD=SeededPass1!" "$SB/data/coolify/source/.env"
-a "force-recreate" "$STATE/docker-compose-calls.txt"
+# Reihenfolge-Regression (v1.0.3): Seed-Stack-Start VOR dem Upgrade,
+# kein force-recreate (Race mit asynchronem Upgrade-Helper)
+if head -1 "$STATE/docker-compose-calls.txt" | command grep -q "^compose up"; then ok_a; else fail_a "erster compose-Aufruf ist nicht 'compose up': $(head -1 "$STATE/docker-compose-calls.txt" 2>/dev/null)"; fi
+a_no "force-recreate" "$STATE/docker-compose-calls.txt"
 
 #==============================================================================
 # C4: --update auf GESTOPPTEM CT → startet ihn selbst (Grube 10)

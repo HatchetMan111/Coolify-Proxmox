@@ -362,15 +362,17 @@ UNIT
 }
 
 #--- Health-Warten ------------------------------------------------------------
-# WICHTIG (Live-Grube CT 116): Das offizielle Upgrade startet die Container
-# asynchron neu — der alte Container antwortet oft noch, während der neue
-# schon läuft. Deshalb: erst 8 s Idle-Grace (damit "alt" tot ist), dann auf
-# HTTP warten UND die Container-PID muss stabil bleiben (kein Neustart mehr).
+# WICHTIG (Live-Gruben CT 116): Das offizielle Upgrade startet Container
+# asynchron neu und läuft bis zu 180 s im Hintergrund (Status-Datei) — der
+# alte Container antwortet in der Zeit oft noch. Deshalb: erst 8 s Idle-Grace,
+# dann auf HTTP warten UND die Container-PID muss stabil bleiben; die
+# Gesamt-Wartezeit ist getrennt hoch (240 s) und wird nur bei HTTP-Antworten
+# verbraucht, damit der Hintergrund-Wait sie nicht künstlich verkürzt.
 wait_health() {
   local tries=0 code="" pid1="" pid2="" stable=0
   info "Warte auf Coolify-Weboberfläche (localhost:${PORT}) ..."
   sleep 8   # Idle-Grace: asynchroner Neustart des Upgrades soll durchlaufen
-  while (( tries < 90 )); do
+  while (( tries < 120 )); do
     # curl -sL: 2xx/3xx zählen (Grube 24 — kein Health-Check ohne -L)
     code="$(curl -sL -o /dev/null -m 5 -w '%{http_code}' "http://localhost:${PORT}/" || true)"
     if [[ "$code" =~ ^(2|3)[0-9][0-9]$ ]]; then
@@ -467,16 +469,21 @@ main() {
   ensure_credentials
 
   if [[ "$MODE" == "update" ]]; then
-    run_official_upgrade
-    # Seed-Werte ERZWINGEN (offizielles Upgrade quotet/übernimmt Altlast aus
-    # .env-Backups — der User würde sonst mit alten Werten booten) und den
-    # asynchron gestarteten Stack deterministisch neu starten.
+    # WICHTIG (Live-Grube CT 116, Race mit asynchronem Upgrade-Helper):
+    # Seed-Werte VOR dem Upgrade in die .env schreiben und den Stack EINMAL
+    # sauber mit den neuen Werten starten — NIE parallel zum Upgrade
+    # creatinine (Compose-Lock, "No such container"). Das Upgrade macht
+    # danach nur noch up -d --remove-orphans --wait (idempotent, --wait
+    # blockiert bis service_healthy — inklusive des 180-s-Hintergrund-Waits).
     apply_root_user_env
-    info "Starte Stack mit den korrigierten Seed-Werten neu ..."
-    compose_cmd up -d --remove-orphans --force-recreate
+    info "Starte Stack mit den korrigierten Seed-Werten (vor dem Upgrade) ..."
+    compose_cmd up -d --remove-orphans
+    run_official_upgrade
   else
     run_official_install
     apply_root_user_env
+    # Installer startet den Stack selbst (bzw. per up -d); Recreate nur,
+    # wenn der Port abweicht (apply_port) — kein Doppel-Start hier.
   fi
 
   apply_port

@@ -26,7 +26,7 @@ Das Script muss **auf dem Proxmox-Host** (als root) ausgeführt werden.
 | Ressourcen | 2 vCPU · 4096 MB RAM · 512 MB Swap · 20 GB Disk (offiziell min. 2 vCPU/2 GB/10 GB — mit eigenen App-Builds knapp) |
 | Features | unprivileged, `nesting=1,keyctl=1` (Docker-in-LXC), `onboot=1` |
 | Hostname | `coolify` |
-| Installation | **offizieller Coolify-Installer** (`cdn.coollabs.io/coolify/install.sh`) — kein eigenes Nachbauen, nichts gepinnt |
+| Installation | **offizieller Coolify-Installer** (`cdn.coollabs.io/coolify/install.sh`), Updates das offizielle `upgrade.sh` — kein eigenes Nachbauen, nichts gepinnt; Seed-Werte werden vor dem Upgrade in die `.env` geschrieben und der Stack **einmalig** sauber gestartet (kein Race mit dem asynchronen Upgrade-Helper) |
 | Login | Root-User wird automatisch angelegt (`ROOT_USER_EMAIL`/`ROOT_USER_PASSWORD` — offizielles Installer-Feature) → **kein Registrierungs-Fenster**; Passwort wird **Coolify-Policy-konform** generiert (min. 8, Groß+Klein, Ziffer, Symbol — reine Hex-Passwörter lehnt der `RootUserSeeder` ab, v1.0.1 fixt das) |
 | Stack | Docker CE + Compose, dann Coolify-Container + Postgres 15 + Redis 7 + Proxy (Traefik) |
 | Web-UI | `http://<CT-IP>:8000` (Port änderbar via `PORT=`) |
