@@ -33,8 +33,8 @@ CREDS_FILE="/root/.coolify-proxmox-credentials"  # Zugangsdaten im CT (0600)
 CT_HOSTNAME="coolify"                      # Gastname des Containers
 CT_ID="${CT_ID:-}"                         # leer = nächste freie ID
 CORES="${CORES:-2}"
-RAM="${RAM:-4096}"                         # MB (offiziell min. 2048 — mit Builds knapp)
-SWAP="${SWAP:-512}"                        # MB
+RAM="${RAM:-6144}"                         # MB (offiziell min. 2048; 6 GB Puffer für One-Click-Builds)
+SWAP="${SWAP:-2048}"                       # MB (CT-Config; zusätzlich Swap-Datei im Inner)
 DISK="${DISK:-20}"                         # GB (Postgres + Redis + Coolify-Images + Apps)
 STORAGE="${STORAGE:-}"                     # leer = automatisch (local-lvm o. ä.)
 BRIDGE="${BRIDGE:-vmbr0}"
@@ -106,7 +106,7 @@ Optionen:
   -h, --help    Diese Hilfe
 
 Umgebungsvariablen (Defaults):
-  CT_ID=nächste freie   CORES=2     RAM=4096   DISK=20
+  CT_ID=nächste freie   CORES=2     RAM=6144   DISK=20
   PORT=8000             TZ=Europe/Berlin
   ROOT_USER_EMAIL=admin@coolify.lan   ROOT_USER_PASSWORD=zufällig generiert
   STORAGE=auto          BRIDGE=vmbr0   VLAN=   TEMPLATE=auto   UNPRIVILEGED=1

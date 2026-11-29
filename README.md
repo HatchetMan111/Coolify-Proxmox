@@ -23,7 +23,7 @@ Das Script muss **auf dem Proxmox-Host** (als root) ausgeführt werden.
 |---|---|
 | CT-ID | automatisch die nächste freie (überschreibbar via `CT_ID=`) |
 | Template | Debian 13 (falls nicht vorhanden: `pveam download`) |
-| Ressourcen | 2 vCPU · 4096 MB RAM · 512 MB Swap · 20 GB Disk (offiziell min. 2 vCPU/2 GB/10 GB — mit eigenen App-Builds knapp) |
+| Ressourcen | 2 vCPU · 6144 MB RAM · 2048 MB Swap (CT) + 2 GB Swap-Datei im CT · 20 GB Disk — Puffer für One-Click-Builds (offiziell min. 2 vCPU/2 GB/10 GB) |
 | Features | unprivileged, `nesting=1,keyctl=1` (Docker-in-LXC), `onboot=1` |
 | Hostname | `coolify` |
 | Installation | **offizieller Coolify-Installer** (`cdn.coollabs.io/coolify/install.sh`), Updates das offizielle `upgrade.sh` — kein eigenes Nachbauen, nichts gepinnt; Seed-Werte werden vor dem Upgrade in die `.env` geschrieben und der Stack **einmalig** sauber gestartet (kein Race mit dem asynchronen Upgrade-Helper) |
@@ -112,6 +112,20 @@ CT_ID=150 PORT=8000 ROOT_USER_EMAIL=phil@meine.de bash -c "$(wget -qLO - https:/
 
 Die Deployments laufen als Docker-Container **innerhalb dieses CTs** — alles lokal,
 keine Cloud-Pflicht.
+
+### Plug and Play (One-Click-Apps)
+
+Der Installer härtet den CT so, dass One-Click-Deploys ohne Nacharbeit laufen:
+
+- **Swap-Datei (2 GB)** im CT + 6 GB RAM — Puffer für Image-Builds (BuildKit)
+- **Quellen-Check** bei jeder Installation: DNS (github.com), Git (`git ls-remote`) und
+  Docker Registry müssen erreichbar sein — sonst Abbruch **vor** dem Deploy mit Klartext
+  (statt still scheitern wie bei nackten Installationen)
+- **BuildKit** aktiviert (Retry um OOM/Netzabbrüche)
+
+Hinweis: Apps mit `latest`-Image (z. B. Actual Budget) werden **gebaut** (BuildKit),
+Apps mit festem Tag werden gepullt. Eigene Domains brauchen einen A-Record auf die
+CT-IP → Traefik holt das Let's-Encrypt-Zert automatisch.
 
 ## Backup — wichtig!
 

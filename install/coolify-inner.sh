@@ -17,6 +17,9 @@
 #     (offizielles Feature des Installers) → kein Registrierungs-Fenster.
 #   - Zugangsdaten liegen im CT in /root/.coolify-proxmox-credentials (0600).
 #   - Idempotent: kann beliebig oft erneut ausgeführt werden.
+#   - v1.0.4: Plug-and-Play-Härtung — Swap-Datei (2 GB) + Quellen-Check
+#     (DNS/Git/Registry) + BuildKit-Retry, damit One-Click-Deploys nicht
+#     still scheitern (Live-Grube CT 116: Actual-Build ohne Log).
 #=============================================================================
 set -euo pipefail
 
@@ -170,6 +173,61 @@ install_docker() {
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
   systemctl enable --now docker
   ok "Docker CE + Compose-Plugin installiert."
+}
+
+#--- Swap-Datei (Plug-and-Play-Puffer für Builds; CT-Config-Swap allein legt
+#    keine Datei an — ohne Datei swapt der Gast real nicht) -------------------
+ensure_swapfile() {
+  local want_mb="${SWAP_MB:-2048}" f="/swapfile"
+  if [[ -f "$f" ]] && [[ "$(swapon --show=NAME --noheadings 2>/dev/null | command grep -c "$f")" -ge 1 ]]; then
+    ok "Swap-Datei aktiv ($(swapon --show=SIZE --noheadings 2>/dev/null | command grep "$f" | awk '{print $1}'))."
+    return 0
+  fi
+  info "Erzeuge Swap-Datei (${want_mb} MB) für Build-Puffer ..."
+  if ! fallocate -l "${want_mb}M" "$f" 2>/dev/null; then
+    dd if=/dev/zero of="$f" bs=1M count="$want_mb" status=none
+  fi
+  chmod 600 "$f"
+  mkswap "$f" >/dev/null
+  swapon "$f" 2>/dev/null || warn "swapon fehlgeschlagen — Swap bleibt inaktiv (Builds evtl. knapp)."
+  if ! command grep -q "^$f " /etc/fstab 2>/dev/null; then
+    echo "$f none swap sw 0 0" >> /etc/fstab
+  fi
+  ok "Swap-Datei aktiv und in /etc/fstab verewigt."
+}
+
+#--- Quellen-Check (Plug-and-Play): DNS + Git + Registry erreichbar? ----------
+# Live-Grube CT 116: Actual-Build scheiterte still ohne Log — wenn DNS/Git/
+# Registry im CT nicht erreichbar sind, schlägt Coolify VOR dem Build fehl.
+check_sources() {
+  local fail=0
+  info "Prüfe Quellen-Erreichbarkeit (DNS, Git, Docker Registry) ..."
+  if ! getent hosts github.com >/dev/null 2>&1; then
+    err "  ✖ DNS: github.com nicht auflösbar — /etc/resolv.conf im CT prüfen"
+    fail=1
+  fi
+  if ! timeout 15 git ls-remote https://github.com/actualbudget/actual-server.git HEAD >/dev/null 2>&1; then
+    err "  ✖ Git: github.com nicht erreichbar (Timeout/Netz) — 'git ls-remote' im CT testet das"
+    fail=1
+  fi
+  if ! timeout 15 curl -fsI -o /dev/null https://registry-1.docker.io/v2/ 2>/dev/null; then
+    err "  ✖ Registry: registry-1.docker.io nicht erreichbar (401 = erreichbar, alles andere = Netz)"
+    fail=1
+  fi
+  if (( fail == 1 )); then
+    die "Quellen-Check fehlgeschlagen — One-Click-Deploys würden still scheitern. Ursache oben beheben (DNS/Netz im CT), dann erneut ausführen."
+  fi
+  ok "Quellen erreichbar (github.com, Git, Docker Registry)."
+}
+
+#--- BuildKit-Feinschliff (Retry bei 137/Netz, plain progress) ----------------
+tune_buildkit() {
+  mkdir -p /etc/docker
+  if [[ ! -f /etc/docker/daemon.json ]] || ! command grep -q '"features"' /etc/docker/daemon.json 2>/dev/null; then
+    printf '{\n  "features": { "buildkit": true }\n}\n' > /etc/docker/daemon.json
+    systemctl restart docker 2>/dev/null || true
+  fi
+  ok "BuildKit aktiviert (Retry um OOM/Netzabbrüche, plain progress via env)."
 }
 
 #--- Zugangsdaten -------------------------------------------------------------
@@ -466,6 +524,9 @@ main() {
   apt_update_with_retries
   base_packages
   install_docker
+  ensure_swapfile
+  tune_buildkit
+  check_sources
   ensure_credentials
 
   if [[ "$MODE" == "update" ]]; then

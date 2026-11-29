@@ -66,7 +66,7 @@ link_real() {
     ln -sf "$real" "$dir/$tool"
   fi
 }
-REAL_TOOLS=(bash cat grep sed awk cut head tail sort tr cp mv rm mkdir mktemp chmod install basename dirname env tee timeout dpkg readlink uname id stat touch sleep openssl fold shuf)
+REAL_TOOLS=(bash cat grep sed awk cut head tail sort tr cp mv rm mkdir mktemp chmod install basename dirname env tee timeout dpkg readlink uname id stat touch sleep openssl fold shuf fallocate mkswap swapon free git dd)
 for t in "${REAL_TOOLS[@]}"; do
   link_real "$BIN_OUTER" "$t"
   link_real "$BIN_INNER" "$t"
@@ -103,6 +103,8 @@ rw() {
   a="${a//\/etc\/systemd\/system/$SB/etc/systemd/system}"
   a="${a//\/root\/coolify-inner.sh/$SB/root/coolify-inner.sh}"
   a="${a//\/root\/.coolify-proxmox-credentials/$SB/root/.coolify-proxmox-credentials}"
+  a="${a//\/swapfile/$SB/swapfile}"
+  a="${a//\/etc\/fstab/$SB/etc/fstab}"
   if [[ "$a" == "/root" ]]; then a="$SB/root"; fi
   printf '%s' "$a"
 }
@@ -144,6 +146,9 @@ case "$cmd" in
           -e "s|/etc/hosts|$SB/etc/hosts|g" \
           -e "s|/etc/os-release|$SB/etc/os-release|g" \
           -e "s|/etc/apt|$SB/etc/apt|g" \
+          -e "s|/swapfile|$SB/swapfile|g" \
+          -e "s|/etc/fstab|$SB/etc/fstab|g" \
+          -e "s|/etc/docker|$SB/etc/docker|g" \
           -e "s|/root/.coolify-proxmox-credentials|$SB/root/.coolify-proxmox-credentials|g" \
           -e "s|/root/coolify-inner.sh|$SB/root/coolify-inner.sh|g" \
           "$src" > "$d"
@@ -358,6 +363,11 @@ case "$url" in
     printf 'MOCK-GPG-KEY\n' > "$dest"
     exit 0
     ;;
+  *registry-1.docker.io*)
+    # 401 = Registry erreichbar (erwartet); 000 = Netz-Problem
+    printf '000'
+    exit 0
+    ;;
   *localhost*|*10.0.0.42*)
     if [[ -f "$ST/healthy" ]]; then
       if [[ "$has_L" == "1" ]]; then printf '200'; else printf '307'; fi
@@ -541,6 +551,58 @@ write_mock "$BIN_INNER" id <<'MOCK'
 exit 0
 MOCK
 
+# fallocate/mkswap/swapon-Mock (Inner; Swap-Datei v1.0.4)
+write_mock "$BIN_INNER" fallocate <<'MOCK'
+#!/usr/bin/env bash
+# Größer-als-Check: Datei muss mind. die gewünschte Größe haben
+want="${2:-0}"; want="${want%M}"
+f="${1:-}"
+if [[ -f "$f" ]]; then
+  have=$(stat -c %s "$f" 2>/dev/null || echo 0)
+  have=$((have / 1024 / 1024))
+  if (( have >= want )); then exit 0; fi
+fi
+exit 1
+MOCK
+write_mock "$BIN_INNER" mkswap <<'MOCK'
+#!/usr/bin/env bash
+exit 0
+MOCK
+write_mock "$BIN_INNER" swapon <<'MOCK'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--show=NAME" ]]; then
+  if [[ -f "${COOLIFY_SWAP_ACTIVE:-/nonexistent}" ]]; then cat "${COOLIFY_SWAP_ACTIVE}"; fi
+  exit 0
+fi
+if [[ "${1:-}" == "--show=SIZE" ]]; then
+  printf '2097152\t\n'
+  exit 0
+fi
+printf '%s\n' "$1" > "${COOLIFY_SWAP_ACTIVE:-/dev/null}"
+exit 0
+MOCK
+
+# free-Mock (Inner; RAM-Anzeige)
+write_mock "$BIN_INNER" free <<'MOCK'
+#!/usr/bin/env bash
+printf '               total        used        free      shared  buff/cache   available\n'
+printf 'Mem:           6144         591        4000         284         768        5504\n'
+printf 'Swap:          2048           0        2048\n'
+MOCK
+
+# git-Mock (Inner; Quellen-Check)
+write_mock "$BIN_INNER" git <<'MOCK'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "ls-remote" ]]; then
+  if [[ "${COOLIFY_SOURCES_FAIL:-0}" == "1" ]]; then
+    echo "mock: git ls-remote fehlgeschlagen" >&2
+    exit 1
+  fi
+  exit 0
+fi
+exit 0
+MOCK
+
 #--- Mock-Assets: OFFIZIELLE Coolify-Scripts (CDN) ----------------------------
 # Verhalten wie die Originale: .env mit APP_KEY + ROOT_USER-Seed, Compose-Dateien
 # (restart: always), Stack-Start. Marker-Zeile = regressionsgesicherter Guard.
@@ -707,7 +769,7 @@ a "--hostname coolify" "$A"
 a "nesting=1,keyctl=1" "$A"
 a "--onboot 1" "$A"
 a "--unprivileged 1" "$A"
-a "--memory 4096" "$A"
+a "--memory 6144" "$A"
 a "--cores 2" "$A"
 a "local-lvm:20" "$A"
 a "ip=dhcp" "$A"
@@ -1108,6 +1170,36 @@ a "Root-User (id 0) existiert NICHT"
 a "Seeder-Diagnose"
 a "Passwort-Policy"
 a "Inner-Setup fehlgeschlagen"
+
+#==============================================================================
+# C28: Plug-and-Play — Swap-Datei wird erzeugt + Quellen-Check läuft grün
+#==============================================================================
+section "C28: Swap + Quellen-Check"
+CASE="C28-swap-sources"; reset_case
+run_outer
+a_exit0
+a "Erzeuge Swap-Datei" "$LOG"
+a "Swap-Datei aktiv" "$LOG"
+a "Quellen erreichbar" "$LOG"
+a "BuildKit aktiviert" "$LOG"
+a "swapon" "$INNER_SRC"
+a "/swapfile" "$INNER_SRC"
+
+#==============================================================================
+# C29: Quellen-Check schlägt fehl (Git nicht erreichbar) → harter Abbruch
+# mit Diagnose, VOR dem Deployment
+#==============================================================================
+section "C29: Quellen unerreichbar"
+CASE="C29-sources-fail"; reset_case
+run_outer COOLIFY_SOURCES_FAIL=1
+a_fail
+a "Quellen-Check fehlgeschlagen"
+a "github.com nicht erreichbar"
+a "One-Click-Deploys würden still scheitern"
+# Gegenprobe: Das Inner-Script lief (exec-inner steht in pct-calls) und brach
+# VOR dem offiziellen Installer ab (kein "Offizielle Installation" im Log)
+a "exec-inner" "$STATE/pct-calls.txt"
+a_no "Offizielle Installation abgeschlossen" "$LOG"
 
 #==============================================================================
 # Summary
