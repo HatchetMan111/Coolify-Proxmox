@@ -66,7 +66,7 @@ link_real() {
     ln -sf "$real" "$dir/$tool"
   fi
 }
-REAL_TOOLS=(bash cat grep sed awk cut head tail sort tr cp rm mkdir mktemp chmod install basename dirname env tee timeout dpkg readlink uname id stat touch sleep openssl fold shuf)
+REAL_TOOLS=(bash cat grep sed awk cut head tail sort tr cp mv rm mkdir mktemp chmod install basename dirname env tee timeout dpkg readlink uname id stat touch sleep openssl fold shuf)
 for t in "${REAL_TOOLS[@]}"; do
   link_real "$BIN_OUTER" "$t"
   link_real "$BIN_INNER" "$t"
@@ -424,7 +424,17 @@ printf '%s\n' "$*" >> "$ST/docker-calls.txt"
 case "${1:-}" in
   --version) printf 'Docker version 27.3.1, mock\n'; exit 0 ;;
   ps)
-    if [[ -f "$ST/healthy" ]]; then printf 'coolify  Up 1 minute\ncoolify-db  Up 1 minute\n'; fi
+    if [[ -f "$ST/healthy" ]]; then
+      printf 'coolify  Up 1 minute\ncoolify-db  Up 1 minute\n'
+      # docker ps --format {{.ID}} (PID-Stabilitätscheck in wait_health)
+      if [[ " $* " == *"{{.ID}}"* ]]; then
+        idf="$ST/container-id"
+        if [[ ! -f "$idf" ]]; then
+          printf 'a1b2c3d4e5f6\n' > "$idf"
+        fi
+        cat "$idf"
+      fi
+    fi
     exit 0
     ;;
   images) printf 'registry.coollabs.io/coollabsio/coolify:latest  1.2GB\n'; exit 0 ;;
@@ -715,6 +725,8 @@ a_file "$SB/data/coolify/source/docker-compose.prod.yml"
 a "APP_KEY=base64:MOCKAPPKEY==" "$SB/data/coolify/source/.env"
 a "APP_PORT=8000" "$SB/data/coolify/source/.env"
 a "ROOT_USER_EMAIL=admin@coolify.lan" "$SB/data/coolify/source/.env"
+a "ROOT_USER_PASSWORD=" "$SB/data/coolify/source/.env"
+a_no "ROOT_USER_PASSWORD='" "$SB/data/coolify/source/.env"
 a "restart: always" "$SB/data/coolify/source/docker-compose.yml"
 a_file "$SB/root/.coolify-proxmox-credentials"
 p="$(stat -c %a "$SB/root/.coolify-proxmox-credentials" 2>/dev/null || echo 0)"
@@ -757,7 +769,7 @@ run_outer CT_ID=200 PORT=9000 ROOT_USER_EMAIL=phil@example.de ROOT_USER_PASSWORD
 a_exit0
 a "200 local:vztmpl" "$STATE/pct-create-args.txt"
 a "APP_PORT=9000" "$SB/data/coolify/source/.env"
-a "--force-recreate" "$STATE/docker-compose-calls.txt"
+a "force-recreate" "$STATE/docker-compose-calls.txt"
 a "COOLIFY_ROOT_EMAIL=phil@example.de" "$SB/root/.coolify-proxmox-credentials"
 a "COOLIFY_ROOT_PASSWORD=Secret123!" "$SB/root/.coolify-proxmox-credentials"
 a "phil@example.de" "$LOG"
@@ -784,6 +796,8 @@ a "APP_KEY=base64:MOCKAPPKEY==" "$SB/data/coolify/source/.env"
 PW_AFTER="$(grep '^COOLIFY_ROOT_PASSWORD=' "$SB/root/.coolify-proxmox-credentials" | cut -d= -f2-)"
 if [[ "$PW_BEFORE" == "$PW_AFTER" && -n "$PW_AFTER" ]]; then ok_a; else fail_a "Credentials wurden beim Update verändert ($PW_BEFORE → $PW_AFTER)"; fi
 a "SeededPass1!" "$LOG"
+a "ROOT_USER_PASSWORD=SeededPass1!" "$SB/data/coolify/source/.env"
+a "force-recreate" "$STATE/docker-compose-calls.txt"
 
 #==============================================================================
 # C4: --update auf GESTOPPTEM CT → startet ihn selbst (Grube 10)
@@ -1076,6 +1090,7 @@ ok_len=0; ok_case=0; ok_digit=0; ok_sym=0
 [[ "$NEWPW" == *[^[:alnum:]]* ]] && ok_sym=1
 if [[ "$ok_len$ok_case$ok_digit$ok_sym" == "1111" ]]; then ok_a; else fail_a "neues Passwort nicht policy-konform: '$NEWPW'"; fi
 a_no "0eded6515670b0e70f53ce44" "$SB/root/.coolify-proxmox-credentials"
+a_no "ROOT_USER_PASSWORD='0eded6515670b0e70f53ce44'" "$SB/data/coolify/source/.env"
 a "Root-User vorhanden"
 a "Verifikation bestanden"
 

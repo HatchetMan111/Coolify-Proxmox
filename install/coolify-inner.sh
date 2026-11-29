@@ -289,6 +289,32 @@ run_official_upgrade() {
   ok "Upgrade abgeschlossen."
 }
 
+#--- Root-User-Werte in die offizielle .env -----------------------------------
+# set_env_var-Muster des offiziellen Installers: ersetzt die Zeile (auch
+# gequotete Werte wie 'alt') bzw. hängt an. WICHTIG: NIE ungequotet per
+# sed — Sonderzeichen im Passwort würden brechen.
+set_env_var() {
+  local key=$1 value=$2
+  if grep -q "^${key}=" "$ENV_FILE"; then
+    KEY="$key" VALUE="$value" awk '!done && index($0, ENVIRON["KEY"] "=") == 1 { $0 = ENVIRON["KEY"] "=" ENVIRON["VALUE"]; done = 1 } { print }' "$ENV_FILE" >"$ENV_FILE.tmp" && mv "$ENV_FILE.tmp" "$ENV_FILE"
+  else
+    printf '%s=%s\n' "$key" "$value" >> "$ENV_FILE"
+  fi
+}
+
+apply_root_user_env() {
+  if [[ ! -f "$ENV_FILE" ]]; then
+    warn "${ENV_FILE} fehlt — Root-User-Env-Override übersprungen."
+    return 0
+  fi
+  # Der offizielle Installer quotet Werte; wir schreiben unquotet (Laravel
+  # dotenv liest beides, unquotet ist eindeutiger) — und erzwingen so, dass
+  # der User NIE mit Altlast aus einer früheren Installation bootet.
+  set_env_var ROOT_USER_EMAIL "$ROOT_USER_EMAIL"
+  set_env_var ROOT_USER_PASSWORD "$ROOT_USER_PASSWORD"
+  ok "ROOT_USER_EMAIL/PASSWORD in die .env geschrieben (Altlast überschrieben)."
+}
+
 #--- Port (APP_PORT in der offiziellen .env) ----------------------------------
 apply_port() {
   if [[ ! -f "$ENV_FILE" ]]; then
@@ -336,15 +362,33 @@ UNIT
 }
 
 #--- Health-Warten ------------------------------------------------------------
+# WICHTIG (Live-Grube CT 116): Das offizielle Upgrade startet die Container
+# asynchron neu — der alte Container antwortet oft noch, während der neue
+# schon läuft. Deshalb: erst 8 s Idle-Grace (damit "alt" tot ist), dann auf
+# HTTP warten UND die Container-PID muss stabil bleiben (kein Neustart mehr).
 wait_health() {
-  local tries=0 code=""
+  local tries=0 code="" pid1="" pid2="" stable=0
   info "Warte auf Coolify-Weboberfläche (localhost:${PORT}) ..."
+  sleep 8   # Idle-Grace: asynchroner Neustart des Upgrades soll durchlaufen
   while (( tries < 90 )); do
     # curl -sL: 2xx/3xx zählen (Grube 24 — kein Health-Check ohne -L)
     code="$(curl -sL -o /dev/null -m 5 -w '%{http_code}' "http://localhost:${PORT}/" || true)"
     if [[ "$code" =~ ^(2|3)[0-9][0-9]$ ]]; then
-      ok "Web-UI antwortet (HTTP ${code})."
-      return 0
+      # PID-Stabilität: 2 aufeinanderfolgende Checks ohne Container-Neustart
+      pid1="$(docker ps --filter name=coolify --format '{{.ID}}' 2>/dev/null | head -1 || true)"
+      sleep 3
+      pid2="$(docker ps --filter name=coolify --format '{{.ID}}' 2>/dev/null | head -1 || true)"
+      if [[ -n "$pid2" && "$pid1" == "$pid2" ]]; then
+        stable=$((stable+1))
+      else
+        stable=0
+      fi
+      if (( stable >= 2 )); then
+        ok "Web-UI antwortet stabil (HTTP ${code}, Container-PID ${pid2} unverändert)."
+        return 0
+      fi
+    else
+      stable=0
     fi
     sleep 2
     tries=$((tries+1))
@@ -424,8 +468,15 @@ main() {
 
   if [[ "$MODE" == "update" ]]; then
     run_official_upgrade
+    # Seed-Werte ERZWINGEN (offizielles Upgrade quotet/übernimmt Altlast aus
+    # .env-Backups — der User würde sonst mit alten Werten booten) und den
+    # asynchron gestarteten Stack deterministisch neu starten.
+    apply_root_user_env
+    info "Starte Stack mit den korrigierten Seed-Werten neu ..."
+    compose_cmd up -d --remove-orphans --force-recreate
   else
     run_official_install
+    apply_root_user_env
   fi
 
   apply_port
