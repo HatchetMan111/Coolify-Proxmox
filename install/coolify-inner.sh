@@ -189,7 +189,14 @@ ensure_swapfile() {
   fi
   chmod 600 "$f"
   mkswap "$f" >/dev/null
-  swapon "$f" 2>/dev/null || warn "swapon fehlgeschlagen — Swap bleibt inaktiv (Builds evtl. knapp)."
+  if swapon "$f" 2>/dev/null; then
+    ok "Swap-Datei aktiv."
+  else
+    # unprivilegierter LXC ohne CAP_SYS_ADMIN: swapon der Datei scheitert,
+    # der CT-Config-Swap (pct swap: 2048) greift trotzdem — Datei bleibt
+    # für den Reboot/privileged-Betrieb vorbereitet.
+    warn "swapon der Datei nicht möglich (LXC-Rechte) — CT-Config-Swap aktiv, Datei für Reboot vorbereitet."
+  fi
   if ! command grep -q "^$f " /etc/fstab 2>/dev/null; then
     echo "$f none swap sw 0 0" >> /etc/fstab
   fi
@@ -210,8 +217,12 @@ check_sources() {
     err "  ✖ Git: github.com nicht erreichbar (Timeout/Netz) — 'git ls-remote' im CT testet das"
     fail=1
   fi
-  if ! timeout 15 curl -fsI -o /dev/null https://registry-1.docker.io/v2/ 2>/dev/null; then
-    err "  ✖ Registry: registry-1.docker.io nicht erreichbar (401 = erreichbar, alles andere = Netz)"
+  # Docker Registry: JEDE HTTP-Antwort (auch 401) = erreichbar; nur 000
+  # (keine Antwort/Timeout) = Netz-Problem. -f würde die 401 als Fehler werten.
+  local reg_code=""
+  reg_code="$(timeout 15 curl -s -o /dev/null -w '%{http_code}' https://registry-1.docker.io/v2/ 2>/dev/null || true)"
+  if [[ ! "$reg_code" =~ ^[0-9][0-9][0-9]$ || "$reg_code" == "000" ]]; then
+    err "  ✖ Registry: registry-1.docker.io nicht erreichbar (HTTP='${reg_code:-keine Antwort}') — Docker-Daemon/Netz im CT prüfen"
     fail=1
   fi
   if (( fail == 1 )); then

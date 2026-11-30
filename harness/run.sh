@@ -364,8 +364,8 @@ case "$url" in
     exit 0
     ;;
   *registry-1.docker.io*)
-    # 401 = Registry erreichbar (erwartet); 000 = Netz-Problem
-    printf '000'
+    # 401 = Registry erreichbar (erwartet); 000 = Netz-Problem (Test unten)
+    printf '%s' "${COOLIFY_REGISTRY_CODE:-401}"
     exit 0
     ;;
   *localhost*|*10.0.0.42*)
